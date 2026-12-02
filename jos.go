@@ -10,10 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Version is the semantic version of the josfox.cloud/jos Go SDK.
@@ -52,7 +56,7 @@ func writeJCS(buf *bytes.Buffer, v any) error {
 			buf.WriteString("0")
 			return nil
 		}
-		buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+		buf.WriteString(formatNumber(f))
 	case float64:
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return errors.New("jos: non-finite float in JCS")
@@ -61,11 +65,17 @@ func writeJCS(buf *bytes.Buffer, v any) error {
 			buf.WriteString("0")
 			return nil
 		}
-		buf.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+		buf.WriteString(formatNumber(x))
 	case int:
-		buf.WriteString(strconv.Itoa(x))
+		if x > 9007199254740992 || x < -9007199254740992 {
+			return errors.New("jos: integer outside exact binary64 range")
+		}
+		buf.WriteString(formatNumber(float64(x)))
 	case int64:
-		buf.WriteString(strconv.FormatInt(x, 10))
+		if x > 9007199254740992 || x < -9007199254740992 {
+			return errors.New("jos: integer outside exact binary64 range")
+		}
+		buf.WriteString(formatNumber(float64(x)))
 	case string:
 		return writeJCSString(buf, x)
 	case []any:
@@ -84,7 +94,15 @@ func writeJCS(buf *bytes.Buffer, v any) error {
 		for k := range x {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		sort.Slice(keys, func(i, j int) bool {
+			a, b := utf16.Encode([]rune(keys[i])), utf16.Encode([]rune(keys[j]))
+			for k := 0; k < len(a) && k < len(b); k++ {
+				if a[k] != b[k] {
+					return a[k] < b[k]
+				}
+			}
+			return len(a) < len(b)
+		})
 		buf.WriteByte('{')
 		for i, k := range keys {
 			if i > 0 {
@@ -116,18 +134,147 @@ func writeJCS(buf *bytes.Buffer, v any) error {
 }
 
 func writeJCSString(buf *bytes.Buffer, s string) error {
-	var tmp bytes.Buffer
-	enc := json.NewEncoder(&tmp)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
-		return err
+	if !utf8.ValidString(s) {
+		return errors.New("jos: invalid UTF-8")
 	}
-	b := tmp.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
+	buf.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"', '\\':
+			buf.WriteByte('\\')
+			buf.WriteRune(r)
+		case '\b':
+			buf.WriteString(`\b`)
+		case '\t':
+			buf.WriteString(`\t`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\f':
+			buf.WriteString(`\f`)
+		case '\r':
+			buf.WriteString(`\r`)
+		default:
+			if r < 0x20 {
+				fmt.Fprintf(buf, `\u%04x`, r)
+			} else {
+				buf.WriteRune(r)
+			}
+		}
 	}
-	buf.Write(b)
+	buf.WriteByte('"')
 	return nil
+}
+
+func formatNumber(f float64) string {
+	if f == 0 {
+		return "0"
+	}
+	if math.Abs(f) >= 1e-6 && math.Abs(f) < 1e21 {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	s := strconv.FormatFloat(f, 'e', -1, 64)
+	i := strings.IndexByte(s, 'e')
+	e, _ := strconv.Atoi(s[i+1:])
+	return s[:i] + fmt.Sprintf("e%+d", e)
+}
+
+// Parse reads one UTF-8 JSON object, rejecting duplicate names and lone surrogate
+// escapes before encoding/json can replace or discard information.
+func Parse(raw []byte) (map[string]any, error) {
+	if !utf8.Valid(raw) {
+		return nil, errors.New("jos: invalid UTF-8")
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(raw) || raw[i] != 'u' {
+			continue
+		}
+		if i+4 >= len(raw) {
+			return nil, errors.New("jos: incomplete unicode escape")
+		}
+		n, err := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		if err != nil {
+			return nil, err
+		}
+		i += 4
+		if n >= 0xdc00 && n <= 0xdfff {
+			return nil, errors.New("jos: lone low surrogate")
+		}
+		if n >= 0xd800 && n <= 0xdbff {
+			if i+6 >= len(raw) || string(raw[i+1:i+3]) != `\u` {
+				return nil, errors.New("jos: lone high surrogate")
+			}
+			low, err := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+			if err != nil || low < 0xdc00 || low > 0xdfff {
+				return nil, errors.New("jos: invalid surrogate pair")
+			}
+			i += 6
+		}
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	v, err := readValue(d)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = d.Token(); err != io.EOF {
+		return nil, errors.New("jos: trailing JSON content")
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return nil, errors.New("jos: expected object")
+	}
+	return obj, nil
+}
+
+func readValue(d *json.Decoder) (any, error) {
+	t, err := d.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := t.(json.Delim); ok {
+		switch delim {
+		case '{':
+			obj := map[string]any{}
+			for d.More() {
+				k, err := d.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := k.(string)
+				if !ok {
+					return nil, errors.New("jos: invalid member name")
+				}
+				if _, exists := obj[key]; exists {
+					return nil, fmt.Errorf("jos: duplicate member %q", key)
+				}
+				v, err := readValue(d)
+				if err != nil {
+					return nil, err
+				}
+				obj[key] = v
+			}
+			_, err := d.Token()
+			return obj, err
+		case '[':
+			arr := []any{}
+			for d.More() {
+				v, err := readValue(d)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, v)
+			}
+			_, err := d.Token()
+			return arr, err
+		default:
+			return nil, errors.New("jos: unexpected delimiter")
+		}
+	}
+	return t, nil
 }
 
 // ComputeIntegrityHash computes the canonical .jos 2.0 SHA-256 digest ("sha256:<hex>") and artifact ID ("art_<hex>").
@@ -136,15 +283,15 @@ func ComputeIntegrityHash(doc map[string]any) (hash string, artID string, err er
 	for k, v := range doc {
 		clone[k] = v
 	}
-	integ := map[string]any{"hash": "", "signature": ""}
 	if orig, ok := doc["integrity"].(map[string]any); ok {
+		integ := map[string]any{"hash": "", "signature": ""}
 		for k, v := range orig {
 			integ[k] = v
 		}
 		integ["hash"] = ""
 		integ["signature"] = ""
+		clone["integrity"] = integ
 	}
-	clone["integrity"] = integ
 	canon, err := CanonicalizeJCS(clone)
 	if err != nil {
 		return "", "", err
@@ -156,6 +303,12 @@ func ComputeIntegrityHash(doc map[string]any) (hash string, artID string, err er
 
 // Seal sets integrity.hash on a .jos document in-place and returns the sealed JSON bytes and artifact ID.
 func Seal(doc map[string]any) ([]byte, string, error) {
+	if doc == nil {
+		return nil, "", errors.New("jos: expected object")
+	}
+	if _, exists := doc["integrity"]; !exists {
+		doc["integrity"] = map[string]any{}
+	}
 	h, art, err := ComputeIntegrityHash(doc)
 	if err != nil {
 		return nil, "", err
@@ -175,10 +328,8 @@ func Seal(doc map[string]any) ([]byte, string, error) {
 
 // Verify checks structural .jos 2.0 validity and verifies integrity.hash if declared.
 func Verify(raw []byte) (artID string, err error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var doc map[string]any
-	if err := dec.Decode(&doc); err != nil {
+	doc, err := Parse(raw)
+	if err != nil {
 		return "", fmt.Errorf("jos: invalid JSON: %w", err)
 	}
 	hdr, ok := doc["jos"].(map[string]any)
@@ -186,10 +337,10 @@ func Verify(raw []byte) (artID string, err error) {
 		return "", errors.New("jos: missing jos header")
 	}
 	ver, _ := hdr["version"].(string)
-	if strings.Count(ver, ".") != 2 {
+	if !regexp.MustCompile(`^2\.[0-9]+\.[0-9]+$`).MatchString(ver) {
 		return "", fmt.Errorf("jos: invalid jos.version %q", ver)
 	}
-	if kind, ok := hdr["kind"].(string); ok && kind != "" && !validKinds[kind] {
+	if kind, ok := hdr["kind"].(string); !ok || !validKinds[kind] {
 		return "", fmt.Errorf("jos: unknown jos.kind %q", kind)
 	}
 	meta, ok := doc["meta"].(map[string]any)

@@ -37,3 +37,22 @@ func main() {
 ## License
 
 Apache-2.0
+
+## Verification scope
+
+`Parse` rejects duplicate JSON member names, trailing JSON values, malformed UTF-8,
+and lone surrogate escapes. `Verify` checks the 2.x header, recognized kind,
+non-empty name, and an optional content hash. It is a structural check, not the
+complete JOS JSON Schema validator or an execution runtime.
+
+Content sealing is SHA-256 tamper detection, not a publisher signature or proof
+of execution. For an unsealed document, the artifact identifier hashes the
+document without adding an integrity member. `Seal` adds the integrity object
+before computing its hash; this intentionally changes the artifact identifier.
+
+Canonical JSON uses UTF-16 key ordering and ECMAScript number/string formatting
+so the supported documents produce the same hashes as the JavaScript and Python
+reference kernels. The library does not normalize legacy JOS forms.
+
+Run `go test ./...` for round-trip sealing, tamper rejection, canonicalization,
+and strict-input regression tests. Run `go vet ./...` for static checks.

@@ -2,7 +2,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 
@@ -34,8 +33,8 @@ func main() {
 		}
 		fmt.Println(art)
 	case "seal":
-		var doc map[string]any
-		if err := json.Unmarshal(raw, &doc); err != nil {
+		doc, err := jos.Parse(raw)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
